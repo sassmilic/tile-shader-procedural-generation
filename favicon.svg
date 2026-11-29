@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-0.5 -0.5 17 17">
+  <!-- The base triangle (see base-triangle.svg) with only its two big circles:
+       add circle(-2.3, 6, 8.8), then cut circle(-1.8, -.1, 11.2), as in pattern.frag.
+       SVG's y points down, so a shader point (x, y) is drawn at (x, 16 - y). -->
+  <defs><clipPath id="t"><path d="M0 0V16H16Z"/></clipPath></defs>
+  <g clip-path="url(#t)">
+    <path fill="#111" d="M0 0V16H16Z"/>
+    <circle fill="#fff" cx="-2.3" cy="10" r="8.8"/>
+    <circle fill="#111" cx="-1.8" cy="16.1" r="11.2"/>
+  </g>
+  <!-- the outline, so the white crescent keeps the triangle's edge on a light tab bar -->
+  <path fill="none" stroke="#111" stroke-width=".8" stroke-linejoin="round" d="M0 0V16H16Z"/>
+</svg>
