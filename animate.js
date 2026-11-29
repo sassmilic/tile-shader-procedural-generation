@@ -38,6 +38,7 @@ const TILE = 32;          // world units per square tile (the triangle, reflecte
 const TRI_MOVE = 1.5;     // how far a triangle's corner can move sideways (grid units)
 const FLASH = 1.2;        // seconds for new code to settle from pink to gray
 const TOGGLE_AFTER = 1.0; // the Questions button appears this long after the code is fully written
+const MAX_DPR = 1.5;      // canvas resolution cap, in pixels per CSS pixel (see resize())
 
 // world windows: [size, offset] as written in main(): px = size / res; p = xy * px - offset
 let ALL_VIEW = [42, 14];       // every shape whole (worked out from the shapes in load())
@@ -121,6 +122,12 @@ function parseProgram(src) {
     p.seamAt = new Function('iTime', `${fract} return ${js(seam)};`);
     const ss = Array.from({ length: 4000 }, (_, i) => p.seamAt(i / 100));
     p.seamRange = [Math.min(...ss), Math.max(...ss)];
+    // the heartbeat: a shape arg with a tail that follows the melt (e.g. ` + melt / 5.`),
+    // compiled once here rather than on every frame
+    p.calls.forEach((c) => {
+      const j = c.tails.findIndex((t) => /melt/.test(t));
+      if (j >= 0) c.pulse = { j, at: new Function('melt', `return ${c.tails[j]};`) };
+    });
   } catch (e) { p.meltAt = p.glowAt = p.seamAt = null; }   // a different shape of program: no rhythm shown
   p.D0 = p.D.replace(/, melt;$/, ';');           // before the melt: plain min / max
   p.add0 = 'void add(float d) { D = min(D, d); }';
@@ -533,42 +540,24 @@ function render() {
   }
   // the heartbeat: a shape whose size follows the melt (its line pulses with it)
   P.calls.forEach((c, i) => {
-    const j = c.tails.findIndex((t) => /melt/.test(t));
     const l = shown.find((x) => x.id === `call:${i}`);
-    if (j < 0 || !P.meltAt || !l || !usesMelt(l)) return;
+    if (!c.pulse || !P.meltAt || !l || !usesMelt(l)) return;
     const v = P.meltAt(iTime);
-    const extra = new Function('melt', `return ${c.tails[j]};`)(v);   // e.g. ` + melt / 5.`
-    rhythm.set(l.id, { k: Math.min(1, v / 0.6), label: `// r = ${(valueOf(`c${i}:${j}`, time) + extra).toFixed(2)}` });
+    const extra = c.pulse.at(v);
+    rhythm.set(l.id, { k: Math.min(1, v / 0.6), label: `// r = ${(valueOf(`c${i}:${c.pulse.j}`, time) + extra).toFixed(2)}` });
   });
   // the sway: the diagonal mirror, pink at either end of its swing
   if (P.seamAt && shown.some((l) => l.id === 'main:fold' && l.parts[0] === P.pFold && P.pFold !== P.pFold0)) {
     const v = P.seamAt(iTime), [lo, hi] = P.seamRange, mid = (lo + hi) / 2;
     rhythm.set('main:fold', { k: Math.min(1, Math.abs(v - mid) / ((hi - lo) / 2 || 1)), label: `// seam = ${v.toFixed(2)}` });
   }
-  codeEl.innerHTML = shown.map((l) => {
-    const r = l.typed === undefined && rhythm.get(l.id), on = active(l);
-    const bg = r && !on ? ` style="background: rgba(255, 232, 243, ${r.k.toFixed(3)})"` : '';
-    return `<div class="ln${l.indent ? ' in' : ''}${on ? ' cur' : ''}"${bg}>${lineHtml(l, time, r) || '&nbsp;'}</div>`;
-  }).join('');
-  tildes(segAt(time).kind === 'start' && time < total);
-  const text = shown.map((l) => {
-    const s = lineText(l, false, time);
-    return l.typed !== undefined ? s.slice(0, Math.round(s.length * l.typed)) : s;
-  }).join('\n');
-  // a Vim command line: the size so far, then a blinking block cursor
-  sizeEl.innerHTML = `:${new TextEncoder().encode(text).length} bytes · ${shown.length} lines<span class="blk">█</span>`;
-
-  // the Questions button: once the last lines (the melt) have been typed, plus a beat;
-  // always while the questions are open, so there's a way back
-  const written = firstOf('melt');
-  toggleEl.classList.toggle('shown',
-    panelEl.classList.contains('q') || time >= written.start + written.typed + TOGGLE_AFTER);
-
-  // keep whatever is being typed or just turned pink in view, unless the reader is scrolling the code
-  const marker = `${segAt(time).start}|${nextMutation}|${shown.length}`;
-  if (performance.now() < readingUntil) return;
-  if (marker !== scrollMarker || shown.some((l) => l.typed !== undefined)) {
-    scrollMarker = marker;
+  // Reads first, then writes. Here the browser's layout from the last frame is still valid, so
+  // reading geometry is free; reading it after changing the DOM would force a second layout
+  // mid-frame. So the free rows and the scroll position are measured on what the last frame
+  // drew (one frame behind, which can't be seen), unless the rows were just replaced (fitCode).
+  const free = rowsUnknown ? null : freeRows();
+  if (follow && performance.now() >= readingUntil) {
+    follow = false;
     const fresh = codeEl.querySelector('.caret') || codeEl.querySelector('span[style]');
     if (fresh) {                                 // scroll the code box only (not the page)
       const r = fresh.getBoundingClientRect(), c = codeEl.getBoundingClientRect();
@@ -576,6 +565,68 @@ function render() {
       else if (r.bottom > c.bottom) codeEl.scrollTop += r.bottom - c.bottom;
     }
   }
+
+  const rows = shown.map((l) => {
+    const r = l.typed === undefined && rhythm.get(l.id), on = active(l);
+    return { cls: `ln${l.indent ? ' in' : ''}${on ? ' cur' : ''}`,
+             style: r && !on ? `background: rgba(255, 232, 243, ${r.k.toFixed(3)})` : '',
+             html: lineHtml(l, time, r) || '&nbsp;' };
+  });
+  codeRowCount = rows.length;
+  let n = free;
+  if (n === null) { setRows(rows); n = freeRows(); rowsUnknown = false; }   // the one forced layout
+  setRows(rows.concat(tildes(n, segAt(time).kind === 'start' && time < total)));
+
+  const text = shown.map((l) => {
+    const s = lineText(l, false, time);
+    return l.typed !== undefined ? s.slice(0, Math.round(s.length * l.typed)) : s;
+  }).join('\n');
+  // a Vim command line: the size so far, then a blinking block cursor
+  const size = `:${new TextEncoder().encode(text).length} bytes · ${shown.length} lines<span class="blk">█</span>`;
+  if (size !== sizeHtml) sizeEl.innerHTML = sizeHtml = size;
+
+  // the Questions button: once the last lines (the melt) have been typed, plus a beat;
+  // always while the questions are open, so there's a way back
+  const written = firstOf('melt');
+  toggleEl.classList.toggle('shown',
+    panelEl.classList.contains('q') || time >= written.start + written.typed + TOGGLE_AFTER);
+
+  // keep whatever is being typed or just turned pink in view (on the next frame, above),
+  // unless the reader is scrolling the code
+  const marker = `${segAt(time).start}|${nextMutation}|${shown.length}`;
+  if (marker !== scrollMarker || shown.some((l) => l.typed !== undefined)) {
+    scrollMarker = marker;
+    follow = true;
+  }
+}
+
+// The code box's rows, updated in place: only a row whose class, background or text differs
+// from what it shows is touched. Most frames only a line or two change (a number gliding, the
+// live values after the clock-driven lines), so the rest of the box is left alone and the browser
+// doesn't have to rebuild, restyle and repaint it.
+let rowCache = [];          // what each row of codeEl shows: { cls, style, html }
+let codeRowCount = 0;       // how many of them are code (the rest are Vim's ~ rows)
+let rowsUnknown = true;     // codeEl was filled by something else (fitCode): measure afresh
+let rowHeight = 20;         // px, one row of code (set in fitCode)
+let sizeHtml = null, follow = false;
+function setRows(rows) {
+  const kids = codeEl.children;
+  rows.forEach((r, i) => {
+    let el = kids[i];
+    if (!el) el = codeEl.appendChild(document.createElement('div'));
+    const was = rowCache[i] || (rowCache[i] = {});
+    if (was.cls !== r.cls) el.className = was.cls = r.cls;
+    if (was.style !== r.style) el.style.cssText = was.style = r.style;
+    if (was.html !== r.html) el.innerHTML = was.html = r.html;
+  });
+  while (kids.length > rows.length) codeEl.lastElementChild.remove();
+  rowCache.length = rows.length;
+}
+// how many whole rows are left below the code
+function freeRows() {
+  const last = codeEl.children[codeRowCount - 1];
+  const used = last ? last.offsetTop + last.offsetHeight - codeEl.offsetTop : 0;
+  return Math.floor((codeEl.clientHeight - used - 1) / rowHeight);
 }
 
 // The reader scrolling the code (touch, wheel, the scrollbar): stop following the changes for a while,
@@ -592,21 +643,16 @@ function welcome() {
           [''], ...['click  ❚❚  to pause', 'click  ◀◀  to start over']
             .map((l, _, all) => [l.padEnd(Math.max(...all.map((x) => x.length))).replace(/ /g, '\u00a0')])];   // as one block
 }
-function tildes(intro) {
-  const cs = getComputedStyle(codeEl);
-  const lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.55;   // one row
-  const last = codeEl.lastElementChild;          // where the code's own rows end
-  const used = last ? last.offsetTop + last.offsetHeight - codeEl.offsetTop : 0;
-  const free = Math.floor((codeEl.clientHeight - used - 1) / lh);
-  if (free <= 0) return;
+// `free` rows of them, as rows for setRows.
+function tildes(free, intro) {
+  if (free <= 0) return [];
   const text = intro ? welcome() : [];
   const first = text.length <= free - 2 ? Math.floor((free - text.length) / 2) : Infinity;   // centred, if it fits
-  let html = '';
-  for (let i = 0; i < free; i++) {
+  return Array.from({ length: free }, (_, i) => {
     const [line, cls] = text[i - first] || [];
-    html += `<div class="ln tl">~${line ? `<span class="intro${cls ? ' ' + cls : ''}">${esc(line)}</span>` : ''}</div>`;
-  }
-  codeEl.insertAdjacentHTML('beforeend', html);
+    return { cls: 'ln tl', style: '',
+             html: `~${line ? `<span class="intro${cls ? ' ' + cls : ''}">${esc(line)}</span>` : ''}` };
+  });
 }
 
 // The code font: 13px (11px on a phone on its side) at most, and smaller if the finished
@@ -635,6 +681,11 @@ function fitCode(compact) {
     while (px + 0.25 <= max && fits(px + 0.25)) px += 0.25;
   }
   document.body.style.setProperty('--code-size', px + 'px');
+  const cs = getComputedStyle(codeEl);
+  rowHeight = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.55;   // one row
+  codeEl.textContent = '';                       // render() fills it again right after
+  rowCache = [];
+  rowsUnknown = true;
 }
 
 function resize() {
@@ -650,7 +701,10 @@ function resize() {
   const beside = ctl.offsetWidth + gap + parseFloat(pad.columnGap || 0) + 240;   // buttons + gaps + at least 240px of code
   const size = Math.floor(Math.max(compact ? 120 : 240, Math.min(free,
     compact ? across - beside : window.innerWidth >= 900 ? window.innerWidth - 640 : window.innerWidth - 32)));
-  const dpr = window.devicePixelRatio || 1;
+  // The canvas's pixels per CSS pixel: the screen's (2 on a Retina display), but at most 1.5.
+  // The shader runs once per pixel every frame, so 2x is 4 times the pixels of 1x; at 1.5x it
+  // is 2.25 times, and the browser scales the picture up to the screen (its edges are soft anyway).
+  const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
   canvas.style.width = canvas.style.height = size + 'px';
   canvas.width = canvas.height = Math.round(size * dpr);
   stage.style.width = size + 'px';
